@@ -5,7 +5,6 @@ import io
 import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -22,12 +21,6 @@ from instaloader.exceptions import (
 )
 from requests import Response, Session
 from requests.exceptions import SSLError, Timeout
-
-
-class _PostWithoutLocation(SimpleNamespace):
-    @property
-    def location(self):
-        raise KeyError("location")
 
 
 class _FakeContext:
@@ -53,8 +46,9 @@ class _FakeContext:
         doc_id: str,
         variables: dict[str, object],
         referer: str | None = None,
+        web_api: bool = False,
     ) -> dict[str, object]:
-        del referer
+        del referer, web_api
         self.metadata_calls.append((doc_id, variables))
         return self.metadata_response
 
@@ -85,48 +79,137 @@ class _FakeLoader:
         }
 
 
+class PinnedWheelIntegrationTest(unittest.TestCase):
+    """Exercise the actual wheel parser, not a mocked Post.from_shortcode."""
+
+    def _fetch_page(self, page, shortcode="PublicPost"):
+        loader = photobook_bridge.instaloader.Instaloader(
+            max_connection_attempts=1, request_timeout=30.0, quiet=True, sleep=False,
+        )
+        self.addCleanup(loader.close)
+        with (
+            patch.object(photobook_bridge.instaloader, "Instaloader", return_value=loader),
+            patch.object(loader.context, "get_page_data", return_value=page) as read_page,
+            patch.object(Session, "send") as unexpected_request,
+            patch.object(loader, "load_session") as read_session,
+        ):
+            try:
+                return json.loads(photobook_bridge.fetch_post(shortcode))
+            finally:
+                read_session.assert_not_called()
+                unexpected_request.assert_not_called()
+                read_page.assert_called_once_with(f"p/{shortcode}/")
+
+    def test_real_anonymous_parser_serializes_public_media(self) -> None:
+        for media in (_iphone_media(is_private=False), _iphone_reel(), _iphone_sidecar()):
+            for caption in (None, {}, {"text": None}, {"text": "caption"}):
+                with self.subTest(code=media["code"], caption=caption):
+                    result = self._fetch_page(_page({**media, "caption": caption}), media["code"])
+                    self.assertIsNone(result["refreshedSession"])
+                    post = result["post"]
+                    self.assertEqual(post["caption"], "caption" if caption and caption.get("text") else "")
+                    self.assertEqual(post["authorAvatarUrl"], media["user"]["profile_pic_url"])
+                    self.assertEqual(post["locationName"], "Shanghai")
+                    self.assertEqual(post["sourceUrl"],
+                                     f"https://www.instagram.com/{'reel' if media['media_type'] == 2 else 'p'}/{media['code']}/")
+                    self.assertEqual([item["mediaType"] for item in post["media"]],
+                                     ["image", "video"] if media["media_type"] == 8 else
+                                     ["video" if media["media_type"] == 2 else "image"])
+
+    def test_only_explicit_page_gate_can_request_session(self) -> None:
+        self.assertEqual(self._fetch_page(_page(None)), {"sessionProbeRequired": True})
+        for page in ([], [{"other": {}}], [{"xig_polaris_media": None}],
+                     [{"xig_polaris_media": {"future_gate": True}}],
+                     *(_page(value) for value in (False, [], {}, "unexpected"))):
+            with self.subTest(page=page):
+                with self.assertRaises(RuntimeError) as caught:
+                    self._fetch_page(page)
+                self.assertEqual(json.loads(str(caught.exception))["code"], "UNSUPPORTED_RESPONSE")
+
+    def test_embedded_privacy_must_be_explicit_without_profile_lookup(self) -> None:
+        media = _iphone_media(is_private=False)
+        for private in (True, None, "false", 0):
+            with self.subTest(private=private):
+                user = {**media["user"], "is_private": private}
+                if private is None:
+                    del user["is_private"]
+                with self.assertRaises(RuntimeError) as caught:
+                    self._fetch_page(_page({**media, "user": user}))
+                self.assertEqual(json.loads(str(caught.exception))["code"],
+                                 "PRIVATE_POST" if private is True else "UNSUPPORTED_RESPONSE")
+
+    def test_polaris_source_does_not_trust_conflicting_internal_fields(self) -> None:
+        private = _iphone_media(is_private=True)
+        private["iphone_struct"] = _iphone_media(is_private=False)
+        with self.assertRaises(RuntimeError) as caught:
+            self._fetch_page(_page(private), private["code"])
+        self.assertIn(json.loads(str(caught.exception))["code"], {"PRIVATE_POST", "UNSUPPORTED_RESPONSE"})
+
+    def test_unrecognized_media_fields_cannot_be_archived_as_valid(self) -> None:
+        media = _iphone_reel()
+        sidecar = _iphone_sidecar()
+        for malformed in ({**media, "video_versions": []},
+                          {**media, "media_type": True},
+                          {**media, "user": {**media["user"], "username": []}},
+                          {**sidecar, "carousel_media": [{**sidecar["carousel_media"][0], "media_type": 99}]}):
+            with self.subTest(code=malformed["code"]):
+                with self.assertRaises(RuntimeError) as caught:
+                    self._fetch_page(_page(malformed), malformed["code"])
+                self.assertEqual(json.loads(str(caught.exception))["code"], "UNSUPPORTED_RESPONSE")
+
+    def test_real_authenticated_parser_forwards_web_api_and_captures_envelopes(self) -> None:
+        for response, expected in (
+            (_html_media_error_response(), "probe"),
+            (_shortcode_web_info_execution_error_response(), "probe"),
+            ({"data": None, "errors": [{"message": "future error"}]}, "probe"),
+            ({"data": None, "errors": [{"code": 404}, {"message": "future"}]}, "probe"),
+            ({"data": None, "errors": [{"code": 429}]}, "RATE_LIMITED"),
+            ({"data": None, "errors": [{"code": 503}]}, "NETWORK_ERROR"),
+            ({"data": None, "errors": [{"code": 404}]}, "POST_UNAVAILABLE"),
+            ({"data": None, "errors": []}, "UNSUPPORTED_RESPONSE"),
+            ({"data": None, "errors": [None]}, "UNSUPPORTED_RESPONSE"),
+            ({"data": {"unknown": {}}}, "UNSUPPORTED_RESPONSE"),
+        ):
+            with self.subTest(response=response):
+                loader = photobook_bridge.instaloader.Instaloader(
+                    max_connection_attempts=1, request_timeout=30.0, quiet=True,
+                )
+                self.addCleanup(loader.close)
+                with (
+                    patch.object(photobook_bridge.instaloader, "Instaloader", return_value=loader),
+                    patch.object(loader.context, "doc_id_graphql_query", return_value=response) as query,
+                    patch.object(Session, "send") as unexpected_request,
+                ):
+                    if expected == "probe":
+                        result = json.loads(photobook_bridge.fetch_post("PublicPost", _session_json()))
+                        self.assertEqual(result, {"mediaInfoRequired": True})
+                    else:
+                        with self.assertRaises(RuntimeError) as caught:
+                            photobook_bridge.fetch_post("PublicPost", _session_json())
+                        self.assertEqual(json.loads(str(caught.exception))["code"], expected)
+                    self.assertEqual(query.call_count, 1)
+                    self.assertTrue(query.call_args.kwargs["web_api"])
+                    unexpected_request.assert_not_called()
+
+
 class BridgePayloadTest(unittest.TestCase):
     def test_health_check_reports_pinned_runtime(self) -> None:
         payload = json.loads(photobook_bridge.health_check())
 
         self.assertTrue(payload["ok"])
-        self.assertTrue(payload["instaloaderVersion"])
+        self.assertEqual(payload["instaloaderVersion"], "4.16.1")
         self.assertEqual(
-            payload["forkCommit"],
-            "b1d233362e335cbbccba5c5e4b614a1032764118",
+            payload["upstreamCommit"],
+            "1edcfb49130506d222d53ea283ae94334f99252c",
         )
 
     def test_serializes_sidecar_without_downloading_media(self) -> None:
-        profile = SimpleNamespace(
-            username="author",
-            full_name="Author",
-            profile_pic_url="https://cdn.example/avatar.jpg",
-        )
-        image = SimpleNamespace(
-            is_video=False,
-            display_url="https://cdn.example/image.jpg",
-            _node={"dimensions": {"width": 1080, "height": 1350}},
-        )
-        video = SimpleNamespace(
-            is_video=True,
-            video_url="https://cdn.example/video.mp4",
-            _node={
-                "dimensions": {"width": 1080, "height": 1920},
-                "video_duration": 3.25,
-            },
-        )
-        post = SimpleNamespace(
-            shortcode="Abc_123",
-            owner_profile=profile,
-            typename="GraphSidecar",
-            caption="正文",
-            date_utc=datetime(2025, 1, 2, tzinfo=timezone.utc),
-            location={"name": "Shanghai"},
-            _node={},
-            get_sidecar_nodes=lambda: [image, video],
-        )
+        media = _iphone_sidecar()
+        media["code"] = "Abc_123"
+        media["carousel_media"][1]["video_duration"] = 3.25
+        post = photobook_bridge.instaloader.Post.from_iphone_struct(_FakeContext(), media)
 
-        payload = photobook_bridge._post_payload(post, expected_shortcode="Abc_123")
+        payload = photobook_bridge._post_payload(post, expected_shortcode="Abc_123", from_media_info=True)
 
         self.assertEqual(payload["sourcePostId"], "Abc_123")
         self.assertEqual(payload["authorUsername"], "author")
@@ -143,22 +226,10 @@ class BridgePayloadTest(unittest.TestCase):
         self.assertEqual(error["code"], "SOURCE_MISMATCH")
 
     def test_missing_optional_location_does_not_abort_payload(self) -> None:
-        post = _PostWithoutLocation(
-            shortcode="NoLocation",
-            owner_profile=SimpleNamespace(
-                username="author",
-                full_name="Author",
-                profile_pic_url=None,
-            ),
-            typename="GraphImage",
-            caption=None,
-            date_utc=datetime(2025, 1, 2, tzinfo=timezone.utc),
-            is_video=False,
-            display_url="https://cdn.example/image.jpg",
-            _node={"dimensions": {"width": 1080, "height": 1350}},
-        )
-
-        payload = photobook_bridge._post_payload(post, expected_shortcode="NoLocation")
+        media = _iphone_media(is_private=False)
+        del media["location"]
+        post = photobook_bridge.instaloader.Post.from_iphone_struct(_FakeContext(), media)
+        payload = photobook_bridge._post_payload(post, expected_shortcode="PublicPost", from_media_info=True)
 
         self.assertIsNone(payload["locationName"])
 
@@ -308,6 +379,7 @@ class SessionBridgeTest(unittest.TestCase):
         loader_factory.assert_called_once_with(
             max_connection_attempts=1,
             request_timeout=30.0,
+            quiet=True,
         )
 
     def test_authenticated_fetch_loads_and_refreshes_session(self) -> None:
@@ -334,165 +406,6 @@ class SessionBridgeTest(unittest.TestCase):
 
         self.assertEqual(loader.loaded_session[0], "archive_user")
         self.assertEqual(payload["refreshedSession"]["cookies"]["sessionid"], "refreshed-session")
-
-    def test_anonymous_html_media_response_requests_session_probe(self) -> None:
-        loader = _FakeLoader()
-        loader.context.metadata_response = _html_media_error_response()
-        with (
-            patch.object(photobook_bridge.instaloader, "Instaloader", return_value=loader),
-            patch.object(
-                photobook_bridge.instaloader.Post,
-                "from_shortcode",
-                side_effect=_raise_metadata_failure,
-            ),
-        ):
-            payload = json.loads(photobook_bridge.fetch_post("PublicPost"))
-
-        self.assertEqual(payload, {"sessionProbeRequired": True})
-        self.assertEqual(len(loader.context.metadata_calls), 1)
-        self.assertEqual(loader.context.iphone_calls, [])
-
-    def test_authenticated_html_media_response_stages_media_info(self) -> None:
-        loader = _FakeLoader()
-        loader.context.metadata_response = _html_media_error_response()
-        with (
-            patch.object(photobook_bridge.instaloader, "Instaloader", return_value=loader),
-            patch.object(
-                photobook_bridge.instaloader.Post,
-                "from_shortcode",
-                side_effect=_raise_metadata_failure,
-            ) as from_shortcode,
-        ):
-            payload = json.loads(
-                photobook_bridge.fetch_post("PublicPost", _session_json())
-            )
-
-        from_shortcode.assert_called_once()
-        self.assertEqual(len(loader.context.metadata_calls), 1)
-        self.assertEqual(loader.context.iphone_calls, [])
-        self.assertEqual(payload, {"mediaInfoRequired": True})
-
-    def test_anonymous_shortcode_web_info_execution_error_requests_session_probe(self) -> None:
-        loader = _FakeLoader()
-        loader.context.metadata_response = _shortcode_web_info_execution_error_response()
-        with (
-            patch.object(photobook_bridge.instaloader, "Instaloader", return_value=loader),
-            patch.object(
-                photobook_bridge.instaloader.Post,
-                "from_shortcode",
-                side_effect=_raise_metadata_failure,
-            ),
-        ):
-            payload = json.loads(photobook_bridge.fetch_post("PublicPost"))
-
-        self.assertEqual(payload, {"sessionProbeRequired": True})
-        self.assertEqual(len(loader.context.metadata_calls), 1)
-        self.assertEqual(loader.context.iphone_calls, [])
-
-    def test_unknown_graphql_error_requests_session_probe_without_fingerprint_matching(self) -> None:
-        loader = _FakeLoader()
-        loader.context.metadata_response = {
-            "data": None,
-            "errors": [
-                {
-                    "message": "future access policy response",
-                    "path": ["a_future_query_name"],
-                    "extensions": {"future_code": "NEW_ACCESS_STATE"},
-                }
-            ],
-        }
-        with (
-            patch.object(photobook_bridge.instaloader, "Instaloader", return_value=loader),
-            patch.object(
-                photobook_bridge.instaloader.Post,
-                "from_shortcode",
-                side_effect=_raise_metadata_failure,
-            ),
-        ):
-            payload = json.loads(photobook_bridge.fetch_post("FuturePost"))
-
-        self.assertEqual(payload, {"sessionProbeRequired": True})
-
-    def test_metadata_explicit_http_codes_keep_their_failure_class(self) -> None:
-        cases = (
-            (429, "RATE_LIMITED"),
-            (503, "NETWORK_ERROR"),
-            (404, "POST_UNAVAILABLE"),
-        )
-        for status_code, expected_code in cases:
-            with self.subTest(status_code=status_code):
-                loader = _FakeLoader()
-                loader.context.metadata_response = {
-                    "data": None,
-                    "errors": [{"code": status_code}],
-                }
-                with (
-                    patch.object(
-                        photobook_bridge.instaloader,
-                        "Instaloader",
-                        return_value=loader,
-                    ),
-                    patch.object(
-                        photobook_bridge.instaloader.Post,
-                        "from_shortcode",
-                        side_effect=_raise_metadata_failure,
-                    ),
-                ):
-                    with self.assertRaises(RuntimeError) as caught:
-                        photobook_bridge.fetch_post("PublicPost")
-
-                error = json.loads(str(caught.exception))
-                self.assertEqual(error["code"], expected_code)
-
-    def test_malformed_or_nonempty_data_metadata_is_unsupported(self) -> None:
-        cases = (
-            {},
-            {"data": None, "errors": []},
-            {"data": None, "errors": ["not-an-object"]},
-            {"data": {"unexpected": True}, "errors": [{"message": "failed"}]},
-        )
-        for response in cases:
-            with self.subTest(response=response):
-                loader = _FakeLoader()
-                loader.context.metadata_response = response
-                with (
-                    patch.object(
-                        photobook_bridge.instaloader,
-                        "Instaloader",
-                        return_value=loader,
-                    ),
-                    patch.object(
-                        photobook_bridge.instaloader.Post,
-                        "from_shortcode",
-                        side_effect=_raise_metadata_failure,
-                    ),
-                ):
-                    with self.assertRaises(RuntimeError) as caught:
-                        photobook_bridge.fetch_post("FuturePost")
-
-                error = json.loads(str(caught.exception))
-                self.assertEqual(error["code"], "UNSUPPORTED_RESPONSE")
-
-    def test_mixed_404_and_unknown_graphql_errors_remain_ambiguous(self) -> None:
-        loader = _FakeLoader()
-        loader.context.metadata_response = {
-            "data": None,
-            "errors": [
-                {"code": 404},
-                {"message": "future access policy response"},
-            ],
-        }
-        with (
-            patch.object(photobook_bridge.instaloader, "Instaloader", return_value=loader),
-            patch.object(
-                photobook_bridge.instaloader.Post,
-                "from_shortcode",
-                side_effect=_raise_metadata_failure,
-            ),
-        ):
-            payload = json.loads(photobook_bridge.fetch_post("FuturePost"))
-
-        self.assertEqual(payload, {"sessionProbeRequired": True})
 
     def test_anonymous_auth_http_status_requests_session_probe(self) -> None:
         for status, reason in ((401, "Unauthorized"), (403, "Forbidden")):
@@ -834,6 +747,66 @@ class SessionBridgeTest(unittest.TestCase):
         self.assertEqual(error["code"], "PRIVATE_POST")
         self.assertIn("私密", error["message"])
 
+    def test_no_secondary_requests_for_authenticated_media_info(self) -> None:
+        # Extra video variants must not cause HEAD requests or a second media-info.
+        original = _iphone_reel()
+        for media, expected in (
+            ({**original, "video_versions": [*original["video_versions"], {"url": "https://cdn.example/alternate.mp4"}]}, None),
+            ({**original, "video_versions": []}, "UNSUPPORTED_RESPONSE"),
+            ({**original, "code": "Other"}, "SOURCE_MISMATCH"),
+        ):
+            with self.subTest(expected=expected):
+                loader = photobook_bridge.instaloader.Instaloader(sleep=False, quiet=True)
+                self.addCleanup(loader.close)
+                with (
+                    patch.object(photobook_bridge.instaloader, "Instaloader", return_value=loader),
+                    patch.object(loader.context, "get_iphone_json", return_value={"items": [media]}) as info,
+                    patch.object(Session, "send") as unexpected_request,
+                ):
+                    if expected:
+                        with self.assertRaises(RuntimeError) as caught:
+                            photobook_bridge.fetch_post_media_info("ReelPost", _session_json())
+                        self.assertEqual(json.loads(str(caught.exception))["code"], expected)
+                    else:
+                        self.assertTrue(json.loads(photobook_bridge.fetch_post_media_info("ReelPost", _session_json()))["post"])
+                    self.assertEqual(info.call_count, 1)
+                    unexpected_request.assert_not_called()
+
+    def test_direct_json_envelope_from_requested_page_preserves_decisions(self) -> None:
+        for envelope, expected in (
+            (_html_media_error_response(), "probe"),
+            (_shortcode_web_info_execution_error_response(), "probe"),
+            ({"data": None, "errors": [{"future": True}]}, "probe"),
+            ({"data": None, "errors": [{"code": 404}, {"future": True}]}, "probe"),
+            ({"data": None, "errors": [{"code": 404}]}, "POST_UNAVAILABLE"),
+            ({"data": None, "errors": [{"code": 429}]}, "RATE_LIMITED"),
+            ({"data": None, "errors": [{"code": 500}]}, "NETWORK_ERROR"),
+            ({"errors": [{"message": "login_required"}]}, "UNSUPPORTED_RESPONSE"),
+            ({"data": {"unexpected": True}, "errors": [{"code": 404}]}, "UNSUPPORTED_RESPONSE"),
+            ({"data": None, "errors": [{"code": 404}, []]}, "UNSUPPORTED_RESPONSE"),
+        ):
+            with self.subTest(envelope=envelope):
+                response = Response()
+                response.status_code = 200
+                response.headers["Content-Type"] = "application/json; charset=utf-8"
+                response.url = "https://www.instagram.com/p/PublicPost/"
+                response._content = json.dumps(envelope).encode()
+                with (patch.object(Session, "send", return_value=response) as send,
+                      patch.object(photobook_bridge.instaloader.InstaloaderContext, "do_sleep")):
+                    if expected == "probe":
+                        self.assertEqual(json.loads(photobook_bridge.fetch_post("PublicPost")),
+                                         {"sessionProbeRequired": True})
+                    else:
+                        with self.assertRaises(RuntimeError) as caught:
+                            photobook_bridge.fetch_post("PublicPost")
+                        self.assertEqual(json.loads(str(caught.exception))["code"], expected)
+                    send.assert_called_once()
+
+    def test_unknown_values_never_request_session_through_exception_text(self) -> None:
+        for error, expected in ((KeyError("login_required"), "UNSUPPORTED_RESPONSE"),
+                                (Timeout("accounts/login"), "NETWORK_ERROR")):
+            self.assertEqual(photobook_bridge._classify_error(error, authenticated=False)[0], expected)
+
     def test_classifies_real_login_network_and_access_errors(self) -> None:
         cases = (
             (LoginRequiredException("login required"), False, "LOGIN_REQUIRED"),
@@ -974,24 +947,13 @@ class SessionBridgeTest(unittest.TestCase):
         self.assertEqual(error["code"], "LOGIN_REQUIRED")
 
 
-def _post(*, is_private: bool) -> SimpleNamespace:
-    profile = SimpleNamespace(
-        username="author",
-        full_name="Author",
-        profile_pic_url=None,
-        is_private=is_private,
-    )
-    return SimpleNamespace(
-        shortcode="PublicPost" if not is_private else "PrivatePost",
-        owner_profile=profile,
-        typename="GraphImage",
-        caption=None,
-        date_utc=datetime(2025, 1, 2, tzinfo=timezone.utc),
-        location=None,
-        is_video=False,
-        display_url="https://cdn.example/image.jpg",
-        _node={"dimensions": {"width": 1080, "height": 1350}},
-    )
+def _page(media):
+    return [{"xig_polaris_media": {"if_not_gated_logged_out": media}}]
+
+
+def _post(*, is_private: bool):
+    node = photobook_bridge.instaloader.Post._normalize_post_data(_iphone_media(is_private=is_private))
+    return photobook_bridge.instaloader.Post(_FakeContext(), node)
 
 
 def _raise_metadata_failure(context: _FakeContext, shortcode: str):

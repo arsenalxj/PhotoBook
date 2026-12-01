@@ -30,7 +30,7 @@ PhotoBook 解决的是“看到一条帖子，分享到手机 App 后长期保�
 
 PhotoBook 没有直接采用 Instaloader 默认的命令行下载和目录管理方式。Instaloader 只负责解析，返回结构化 JSON 和媒体地址；实际文件下载、SHA-256 校验、缩略图生成、SQLite 事务和 Android 生命周期管理均由 PhotoBook 完成。
 
-当前 APK 固定使用基于 Instaloader `4.15.2` 的 [hyperplural/instaloader fork](https://github.com/hyperplural/instaloader)，提交为 [`b1d233362e335cbbccba5c5e4b614a1032764118`](https://github.com/hyperplural/instaloader/commit/b1d233362e335cbbccba5c5e4b614a1032764118)。wheel 的来源、提交和 SHA-256 记录在 [`client/android/python/wheels/SOURCE.md`](client/android/python/wheels/SOURCE.md)。Instaloader 使用 MIT License。
+当前源码固定使用官方 Instaloader [4.16.1](https://github.com/instaloader/instaloader/releases/tag/v4.16.1) 的纯 Python wheel。匿名抓取直接解析公开帖子页，不再依赖旧版匿名 GraphQL 查询。wheel 的来源、提交和 SHA-256 记录在 [`client/android/python/wheels/SOURCE.md`](client/android/python/wheels/SOURCE.md)。Instaloader 使用 MIT License。
 
 ## 实现思路
 

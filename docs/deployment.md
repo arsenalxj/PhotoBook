@@ -22,13 +22,9 @@ MinIO 9.0.3 默认依赖的 `simple-xml-safe` 需要 Android 不提供的 StAX�
 
 Live Photo 转 GIF 固定使用 `com.squareup:gifencoder:0.10.1`，来源为 Maven Central，许可证为 Apache-2.0。只在用户明确选择“保存/分享为 GIF”时本机转码；原生 GIF 不重新编码。
 
-客户端必须使用项目记录的 fork 提交：
+客户端固定使用官方 Instaloader [4.16.1](https://github.com/instaloader/instaloader/commit/1edcfb49130506d222d53ea283ae94334f99252c) 的 PyPI 纯 Python wheel。从官方 PyPI 获取后，按 `client/android/python/wheels/SOURCE.md` 校验 SHA-256，再由 Chaquopy 打包；发布构建不动态拉取 Instaloader。
 
-```text
-https://github.com/hyperplural/instaloader/commit/b1d233362e335cbbccba5c5e4b614a1032764118
-```
-
-构建流程先生成纯 Python wheel，放入 `client/android/python/wheels/`，再由 Chaquopy 打包。不得在发布构建时动态拉取未固定版本，也不得无说明切回 PyPI 官方版本。
+4.16.1 匿名抓取直接解析公开帖子页，不再先发匿名 GraphQL 再请求 permalink。升级时必须保留真实 `Post.from_shortcode` 和传输层的脱敏测试，区分登录墙、无权限、网络故障和未知结构；构建通过不能替代设备端实际归档验证。
 
 wheel 更新时必须同时更新来源提交、SHA-256、Python 桥 fixture 测试和 Android debug APK 验证。
 
@@ -41,7 +37,7 @@ flutter analyze
 flutter test
 PYTHONPATH=android/app/src/main/python \
   uv run --python 3.13 --with pytest \
-  --with ./android/python/wheels/instaloader-4.15.2-py3-none-any.whl \
+  --with ./android/python/wheels/instaloader-4.16.1-py3-none-any.whl \
   --with requests==2.34.2 \
   --with charset-normalizer==3.4.9 \
   --with idna==3.18 \

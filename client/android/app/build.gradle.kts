@@ -143,7 +143,7 @@ chaquopy {
         version = "3.13"
         buildPython(resolveBuildPython())
         pip {
-            install("../python/wheels/instaloader-4.15.2-py3-none-any.whl")
+            install("../python/wheels/instaloader-4.16.1-py3-none-any.whl")
             install("requests==2.34.2")
             install("charset-normalizer==3.4.9")
             install("idna==3.18")
