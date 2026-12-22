@@ -115,6 +115,58 @@ class InstaloaderTransportTest(unittest.TestCase):
             with self.subTest(location=location):
                 self.assertEqual(self._anonymous("", status=302, location=location)["code"], "UNSUPPORTED_RESPONSE")
 
+    def test_ambiguous_post_error_page_allows_one_public_media_confirmation(self):
+        self.assertEqual(self._anonymous(_error_page()), {"sessionProbeRequired": True})
+        # Kotlin owns the cancellation check and supplies a ready session separately.
+        result = self._authenticated({"status": "ok", "items": [_media()]})
+        self.assertEqual(result["post"]["sourcePostId"], SHORTCODE)
+        self.assertEqual(result["post"]["media"][0]["url"], "https://cdn.example/image.jpg")
+        private = _media()
+        private["user"]["is_private"] = True
+        self.assertEqual(self._authenticated({"items": [private]})["code"], "PRIVATE_POST")
+        self.assertEqual(self._anonymous(_error_page(), status=404)["code"], "POST_UNAVAILABLE")
+
+    def test_error_page_decision_does_not_depend_on_presentation(self):
+        for page in (
+            _error_page(),
+            _error_page(props={"show_lox_redesigned_404_page": True}),
+            _error_page(props={"show_lox_redesigned_404_page": False}),
+            _error_page(props={"layout_variant": "next"}, component="NewErrorLayout.react"),
+            _error_page(host_props={"display_mode": "compact"}),
+        ):
+            with self.subTest(page=page):
+                self.assertEqual(self._anonymous(page), {"sessionProbeRequired": True})
+
+    def test_only_the_requested_posts_initial_error_route_is_recognized(self):
+        for page in (
+            _error_page(path="/p/DifferentPost/"),
+            _error_page(props={"page_type": "PROFILE"}),
+            _error_page(route_name="comet.igweb.UnknownRoute"),
+            _error_page(props={"failure_reason": "unknown"}),
+            _error_page(omit="failure_reason"),
+            _error_page(omit="restricted_age"),
+            _error_page(props={"restricted_age": 18}),
+            _error_page(props={"restricted_age": False}),
+            _error_page(host_props={"restricted_age": 18}),
+            _error_page(host_props={"failure_reason": "blocked"}),
+            _error_page(trace="polaris.challenge"),
+            _error_page(page_id="challengePage"),
+            _error_page() + _post_page(None),
+            _error_page() + _post_page({GATE: False}),
+            _error_page() + _post_page({"unknown": None}),
+            _error_page() + _error_page(path="/p/AnotherPost/"),
+            _error_page().replace('"initialize"', '"preload"'),
+            _error_page().replace('"rootView": {', '"rootView": null, "unused": {'),
+            '<script type="application/json">{"name":"comet.igweb.PolarisErrorRoute"}</script>',
+        ):
+            with self.subTest(page=page):
+                self.assertEqual(self._anonymous(page)["code"], "UNSUPPORTED_RESPONSE")
+        # An error marker must never override actual post data or an explicit gate.
+        public = _post_page({GATE: _media()}) + _error_page()
+        self.assertEqual(self._anonymous(public)["post"]["sourcePostId"], SHORTCODE)
+        gated = _post_page({GATE: None}) + _error_page()
+        self.assertEqual(self._anonymous(gated), {"sessionProbeRequired": True})
+
     def test_unknown_page_or_malformed_gate_is_not_a_login_wall(self):
         pages = {
             "arbitrary HTML": "<html>Please login to Instagram</html>",
@@ -206,6 +258,24 @@ class InstaloaderTransportTest(unittest.TestCase):
                         {"status": "ok", "items": {}}):
             with self.subTest(payload=payload):
                 self.assertEqual(self._authenticated(payload)["code"], "UNSUPPORTED_RESPONSE")
+
+
+def _error_page(*, path=f"/p/{SHORTCODE}/", props=None, omit=None, host_props=None,
+                route_name="comet.igweb.PolarisErrorRoute", component="PolarisErrorRoot.react",
+                trace="polaris.httpErrorPage", page_id="httpErrorPage"):
+    fields = {"page_type": "MEDIA", "failure_reason": None, "restricted_age": None, **(props or {})}
+    if omit:
+        del fields[omit]
+    route = {
+        "url": path, "canonicalRouteName": route_name, "tracePolicy": trace,
+        "polarisRouteConfig": {"pageID": page_id},
+        "rootView": {"props": fields, "resource": {"__dr": component}},
+    }
+    if host_props is not None:
+        route["hostableView"] = {"props": {**fields, **host_props}}
+    init = ["CometPlatformRootClient", "initialize", [], [{"initialRouteInfo": {"route": route}}]]
+    handler = ["ScheduledServerJS", "handle", [], [{"__bbox": {"require": [init]}}]]
+    return '<script type="application/json" data-sjs>' + json.dumps({"require": [handler]}) + '</script>'
 
 
 def _html(result):

@@ -93,17 +93,84 @@ def _no_redirects(session, response, host, path, params, use_post):
     return response
 
 
+def _server_arguments(payload: Any, module: str, method: str):
+    calls = payload.get("require") if isinstance(payload, dict) else None
+    if not isinstance(calls, list):
+        return
+    for call in calls:
+        if (isinstance(call, list) and len(call) >= 4 and call[:2] == [module, method]
+                and isinstance(call[3], list) and call[3] and isinstance(call[3][0], dict)):
+            yield call[3][0]
+
+
+def _initial_route(html: str) -> dict[str, Any] | None:
+    """Extract one navigation target, ignoring preloads and resource lists."""
+    route = None
+    for script in re.finditer(r'<script type="application/json"[^>]*>(.*?)</script>', html, re.DOTALL):
+        if "initialRouteInfo" not in script[1]:
+            continue
+        try:
+            payload = json.loads(script[1])
+        except ValueError:
+            return None
+        for handler in _server_arguments(payload, "ScheduledServerJS", "handle"):
+            for init in _server_arguments(handler.get("__bbox"), "CometPlatformRootClient", "initialize"):
+                info = init.get("initialRouteInfo")
+                if route is not None or not isinstance(info, dict) or not isinstance(info.get("route"), dict):
+                    return None
+                route = info["route"]
+    return route
+
+
+def _is_ambiguous_post_route(route: dict[str, Any] | None, shortcode: str) -> bool:
+    # Layout flags and component names are not access decisions. An explicit
+    # restriction, missing evidence or conflicting views must never enable login.
+    if (not route or route.get("url") != f"/p/{shortcode}/"
+            or route.get("canonicalRouteName") != "comet.igweb.PolarisErrorRoute"):
+        return False
+    config = route.get("polarisRouteConfig", {})
+    if (not isinstance(config, dict) or config.get("pageID", "httpErrorPage") != "httpErrorPage"
+            or route.get("tracePolicy", "polaris.httpErrorPage") != "polaris.httpErrorPage"):
+        return False
+    for key in ("rootView", "hostableView"):
+        if key == "hostableView" and key not in route:
+            continue
+        view = route.get(key)
+        props = view.get("props") if isinstance(view, dict) else None
+        if not (isinstance(props, dict) and props.get("page_type") == "MEDIA"
+                and "failure_reason" in props and props["failure_reason"] is None
+                and "restricted_age" in props and props["restricted_age"] is None):
+            return False
+    return True
+
+
 class _MetadataResponseContext:
     def __init__(self, context: Any, shortcode: str) -> None:
         self._context = context
         self._shortcode = shortcode
         self.response: dict[str, Any] | None = None
+        self._public_page: Response | None = None
+
+    def check_public_page(self, response: Response) -> None:
+        _check_public_page_status(response)
+        if (response.url == f"https://www.instagram.com/p/{self._shortcode}/"
+                and response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "text/html"):
+            self._public_page = response
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._context, name)
 
     def get_page_data(self, path: str) -> Any:
-        page = self._context.get_page_data(path)
+        try:
+            page = self._context.get_page_data(path)
+            # Only inspect the same HTML on an empty parse. An actual post or
+            # malformed query must not be overridden by an error-page marker.
+            if page == [] and self._public_page is not None:
+                route = _initial_route(self._public_page.text)
+                if _is_ambiguous_post_route(route, self._shortcode):
+                    raise instaloader_exceptions.LoginRequiredException()
+        finally:
+            self._public_page = None
         # Mirror the pinned parser's selection, but never conflate missing keys,
         # malformed falsey media and the explicit logged-out gate (JSON null).
         polaris = next((d["xig_polaris_media"] for d in page if d.get("xig_polaris_media")), None)
@@ -246,8 +313,6 @@ def _loader_with_session(session_json: str | None) -> tuple[Any, dict[str, Any] 
     session = _session_from_json(session_json)
     if session is not None:
         loader.load_session(session["username"], session["cookies"])
-    else:
-        loader.context._raise_if_login_redirect = _check_public_page_status
     return loader, session
 
 
@@ -325,6 +390,8 @@ def _post_caption(post: Any, raw: Any) -> str:
 
 def _fetch_post_metadata(loader: Any, shortcode: str, *, authenticated: bool) -> Any:
     context = _MetadataResponseContext(loader.context, shortcode)
+    if not authenticated:
+        loader.context._raise_if_login_redirect = context.check_public_page
     try:
         return instaloader.Post.from_shortcode(context, shortcode)
     except instaloader_exceptions.QueryReturnedForbiddenException:
